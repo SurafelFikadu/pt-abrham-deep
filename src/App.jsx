@@ -209,6 +209,7 @@ export default function App() {
   const [info, setInfo] = useState("");
   const [selected, setSelected] = useState(-1);
   const [view, setView] = useState({ cx: 0, cy: 0, scale: 1 });
+  const [initialView, setInitialView] = useState(null);          // NEW
   const [tendonPaths, setTendonPaths] = useState([]);
   const [bgEntities, setBgEntities] = useState([]);
   const [chairAnnotations, setChairAnnotations] = useState([]);
@@ -323,7 +324,7 @@ export default function App() {
           ...rc,
           height: h,
           textHandle: best.handle,
-          textHeight: best.textHeight || 10,   // NEW: carry text height
+          textHeight: best.textHeight || 10,
         });
       }
     }
@@ -360,7 +361,7 @@ export default function App() {
           x: c.x, y: c.y, height: c.height, along: proj.along,
           chairHandle: c.handle,
           textHandle: c.textHandle,
-          textHeight: c.textHeight,            // carry through
+          textHeight: c.textHeight,
           tendonVertices: bestTendon.vertices,
         });
         chairsByTendon.set(bestTendon.handle, list);
@@ -380,7 +381,6 @@ export default function App() {
       chairsByTendon.set(handle, kept);
     }
 
-    // chair annotations
     const annotations = [];
     for (const [, list] of chairsByTendon) {
       for (const c of list) {
@@ -403,12 +403,11 @@ export default function App() {
         annotations.push({
           x: c.x, y: c.y, height: c.height, textRot,
           textHandle: c.textHandle,
-          textHeight: c.textHeight,            // carried in
+          textHeight: c.textHeight,
         });
       }
     }
 
-    // remove duplicate chair-height texts from bg
     const bgFiltered = bg.filter(d => {
       if (d.kind !== "text") return true;
       for (const a of annotations) {
@@ -484,7 +483,9 @@ export default function App() {
     const canvasW = canvasRef.current?.clientWidth || 1000;
     const canvasH = canvasRef.current?.clientHeight || 600;
     const scale = Math.min(canvasW / w, canvasH / h) * 0.9;
-    setView({ cx, cy, scale });
+    const newView = { cx, cy, scale };
+    setView(newView);
+    setInitialView(newView);                                     // NEW
   };
 
   // ---------- DRAW ----------
@@ -545,7 +546,6 @@ export default function App() {
       }
     }
 
-    // Tendons
     ctx.strokeStyle = "#cccccc";
     ctx.lineWidth = 1.5;
     for (const path of tendonPaths) {
@@ -556,7 +556,6 @@ export default function App() {
       ctx.stroke();
     }
 
-    // Red tick only (top tendon)
     const TICK_UNITS = 300;
     const tickPx = TICK_UNITS * scale;
     ctx.strokeStyle = "#ff0000";
@@ -571,10 +570,9 @@ export default function App() {
       ctx.stroke();
     }
 
-    // Chair height annotations — scale with drawing, minimum 6px
     ctx.fillStyle = "#88ccff";
     for (const a of chairAnnotations) {
-      const fontPx = Math.max(6, a.textHeight * scale);   // FIXED: scales with zoom
+      const fontPx = Math.max(6, a.textHeight * scale);
       const sx = toScreenX(a.x), sy = toScreenY(a.y);
       ctx.save();
       ctx.translate(sx + 8, sy - 8);
@@ -625,10 +623,17 @@ export default function App() {
     setView(v => ({ ...v, cx: p.x, cy: p.y, scale: Math.max(v.scale, 1) }));
   };
 
+  const resetView = () => {                                       // NEW
+    if (initialView) setView(initialView);
+  };
+
   return (
     <div style={{ padding: 20, fontFamily: "sans-serif" }}>
       <h1>PT Slab — Tendon Crossings</h1>
       <input type="file" accept=".dxf" onChange={handleFile} />
+      <button onClick={resetView} disabled={!initialView} style={{ marginLeft: 8, padding: "2px 10px" }}>
+        Reset zoom
+      </button>
       <p style={{ color: "#555" }}>{info}</p>
 
       <canvas
