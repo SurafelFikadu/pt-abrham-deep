@@ -96,6 +96,57 @@ function sanitizeText(raw) {
   return s;
 }
 
+// ---------- NEW: raw-text ATTRIB parser ----------
+// dxf-parser does not expose ATTRIB entities. We scan the raw DXF text
+// to extract tag/value pairs and their (x, y) positions.
+function parseAttribsFromRawText(text) {
+  const lines = text.split(/\r?\n/);
+  const attribs = [];
+  let cur = null;
+  for (let i = 0; i < lines.length; i++) {
+    const code = lines[i].trim();
+    const val = (lines[i + 1] || "").trim();
+    if (code === "0" && val === "ATTRIB") {
+      if (cur && cur.tag && cur.value != null) attribs.push(cur);
+      cur = { tag: null, value: null, handle: null, layer: null, x: null, y: null };
+    } else if (cur) {
+      if (code === "2") cur.tag = val;
+      else if (code === "1") cur.value = val;
+      else if (code === "5") cur.handle = val;
+      else if (code === "8") cur.layer = val;
+      else if (code === "10") cur.x = parseFloat(val);
+      else if (code === "20") cur.y = parseFloat(val);
+      else if (code === "0") {
+        if (cur.tag && cur.value != null) attribs.push(cur);
+        cur = null;
+      }
+    }
+  }
+  if (cur && cur.tag && cur.value != null) attribs.push(cur);
+  return attribs;
+}
+
+// Group ATTRIBs by the INSERT that owns them.
+// Grouping rule: consecutive ATTRIBs whose "handle" values are consecutive
+// in the file (ATTRIBs of one INSERT appear together in the DXF text).
+function groupAttribsByInsert(attribs) {
+  const groups = [];
+  let cur = [];
+  let prevHandle = null;
+  for (const a of attribs) {
+    const h = a.handle ? parseInt(a.handle, 16) : null;
+    if (cur.length === 0 || (prevHandle != null && h != null && Math.abs(h - prevHandle) <= 3)) {
+      cur.push(a);
+    } else {
+      groups.push(cur);
+      cur = [a];
+    }
+    prevHandle = h;
+  }
+  if (cur.length) groups.push(cur);
+  return groups;
+}
+
 // ---------- matchers ----------
 function isShortLine(e) {
   if (e.type !== "LINE") return false;
@@ -209,10 +260,12 @@ export default function App() {
   const [info, setInfo] = useState("");
   const [selected, setSelected] = useState(-1);
   const [view, setView] = useState({ cx: 0, cy: 0, scale: 1 });
-  const [initialView, setInitialView] = useState(null);          // NEW
+  const [initialView, setInitialView] = useState(null);
   const [tendonPaths, setTendonPaths] = useState([]);
   const [bgEntities, setBgEntities] = useState([]);
   const [chairAnnotations, setChairAnnotations] = useState([]);
+  const [anchorageAnnotations, setAnchorageAnnotations] = useState([]);
+  const [strandLabels, setStrandLabels] = useState([]);
 
   const canvasRef = useRef(null);
   const dragRef = useRef(null);
@@ -231,6 +284,8 @@ export default function App() {
       return;
     }
 
+    window.__dxf = dxf;
+
     const rawTendons = dxf.entities.filter(isTendonEntity);
     const tendons = [];
     for (const t of rawTendons) {
@@ -240,6 +295,39 @@ export default function App() {
     }
     console.log("tendons (raw/normalized):", rawTendons.length, "/", tendons.length);
 
+    // ---------- Strand labels from raw-text ATTRIB parser ----------
+    const attribs = parseAttribsFromRawText(text);
+    console.log("ATTRIB entities (raw text):", attribs.length);
+    const groups = groupAttribsByInsert(attribs);
+    console.log("ATTRIB groups (per-INSERT):", groups.length);
+
+    const strandLabelInserts = [];
+    for (const g of groups) {
+      let strand = null, tendon = null, tx = null, ty = null;
+      for (const a of g) {
+        const tag = String(a.tag || "").toUpperCase();
+        const val = sanitizeText(a.value || "");
+        if (tag === "STRAND" && val) strand = val;
+        if (tag === "TENDON" && val) {
+          tendon = val;
+          tx = a.x; ty = a.y;   // use TENDON attribute position as the label anchor
+        }
+      }
+      if (!strand && !tendon) continue;
+      let label = "";
+      if (tendon) label += tendon;
+      if (strand) label += (label ? "  " : "") + strand + "s";
+      if (!label) continue;
+      strandLabelInserts.push({
+        x: tx ?? g[0].x ?? 0,
+        y: ty ?? g[0].y ?? 0,
+        label, strand, tendon,
+      });
+    }
+    console.log("strand-label blocks:", strandLabelInserts.length,
+      strandLabelInserts.slice(0, 5).map(l => l.label));
+
+    // ---------- Background ----------
     const chairLayerRe = /soporte|chair|px-hide|py-hide|fj-pt-text-[xy]1/i;
     const bg = [];
     let xrefCount = 0;
@@ -247,29 +335,12 @@ export default function App() {
       if (e.type === "INSERT") {
         if (e.name === "XREF") xrefCount++;
         if (isChairLikeInsert(e)) {
-          if (e.position) {
-            bg.push({ kind: "point", x: e.position.x, y: e.position.y, color: "#ff8800" });
-          }
+          if (e.position) bg.push({ kind: "point", x: e.position.x, y: e.position.y, color: "#ff8800" });
           continue;
         }
         const color = chairLayerRe.test(e.layer || "") ? "#ff8800" : "#888888";
         const children = expandInsert(e, dxf.blocks || {}, 0, color);
         for (const c of children) bg.push(c);
-        if (Array.isArray(e.attribs)) {
-          for (const a of e.attribs) {
-            const p = a.startPoint || a.position;
-            if (!p) continue;
-            const wp = transformPoint(p, e);
-            const txt = sanitizeText(a.value || a.text || "");
-            if (!txt) continue;
-            bg.push({
-              kind: "text", x: wp.x, y: wp.y, text: txt,
-              h: (a.textHeight || a.height || 10) * (e.xScale ?? 1),
-              color: "#ffcc66",
-              rot: 0,
-            });
-          }
-        }
       } else {
         const d = entityToDrawable(e);
         if (d) {
@@ -278,11 +349,10 @@ export default function App() {
         }
       }
     }
-    if (xrefCount) {
-      console.warn(`Found ${xrefCount} XREF insert(s). XREF contents are NOT in the DXF file and cannot be rendered.`);
-    }
+    if (xrefCount) console.warn(`Found ${xrefCount} XREF insert(s). XREF contents are NOT in the DXF file.`);
     console.log("background entities:", bg.length);
 
+    // ---------- Chairs ----------
     const chairBlocks = dxf.entities.filter(isChairLikeInsert);
     const chairLines = [];
     for (const e of dxf.entities) {
@@ -320,16 +390,76 @@ export default function App() {
       const maxDist = rc.kind === "block" ? 300 : 800;
       if (best && bestDist < maxDist) {
         const h = parseFloat(String(best.text).replace(/[^\d.]/g, ""));
-        chairs.push({
-          ...rc,
-          height: h,
-          textHandle: best.handle,
-          textHeight: best.textHeight || 10,
-        });
+        chairs.push({ ...rc, height: h, textHandle: best.handle, textHeight: best.textHeight || 10 });
       }
     }
     const cleaned = chairs.filter(c => c.height > 1 && c.height < 2000);
 
+    // ---------- Anchorage detection ----------
+    const heightCandidates = [];
+    for (const e of dxf.entities) {
+      if (e.type === "TEXT" && e.startPoint) {
+        const m = String(e.text || "").match(/(\d+(?:\.\d+)?)/);
+        if (m) {
+          const v = parseFloat(m[1]);
+          if (v >= 20 && v <= 500) heightCandidates.push({ x: e.startPoint.x, y: e.startPoint.y, value: v, textHeight: e.textHeight || 10 });
+        }
+      } else if (e.type === "MTEXT" && e.position) {
+        const m = String(e.text || "").match(/(\d+(?:\.\d+)?)/);
+        if (m) {
+          const v = parseFloat(m[1]);
+          if (v >= 20 && v <= 500) heightCandidates.push({ x: e.position.x, y: e.position.y, value: v, textHeight: e.height || 10 });
+        }
+      }
+    }
+    // also include ATTRIB numeric values
+    for (const a of attribs) {
+      if (a.x == null || a.y == null) continue;
+      const m = String(a.value || "").match(/(\d+(?:\.\d+)?)/);
+      if (m) {
+        const v = parseFloat(m[1]);
+        if (v >= 20 && v <= 500) heightCandidates.push({ x: a.x, y: a.y, value: v, textHeight: 10 });
+      }
+    }
+    console.log("height candidates:", heightCandidates.length);
+
+    const anchoragePositions = [];
+    const END_SNAP = 800;
+    const CHAIR_COVER = 500;
+    for (const e of dxf.entities) {
+      if (e.type !== "INSERT" || !e.position) continue;
+      if (isChairLikeInsert(e)) continue;
+      let isNearEnd = false;
+      for (const t of tendons) {
+        const first = t.vertices[0];
+        const last = t.vertices[t.vertices.length - 1];
+        if (Math.hypot(e.position.x - first.x, e.position.y - first.y) < END_SNAP) { isNearEnd = true; break; }
+        if (Math.hypot(e.position.x - last.x, e.position.y - last.y) < END_SNAP) { isNearEnd = true; break; }
+      }
+      if (!isNearEnd) continue;
+      let covered = false;
+      for (const c of cleaned) {
+        if (Math.hypot(c.x - e.position.x, c.y - e.position.y) < CHAIR_COVER) { covered = true; break; }
+      }
+      if (covered) continue;
+      anchoragePositions.push({ x: e.position.x, y: e.position.y });
+    }
+    console.log("anchorage positions:", anchoragePositions.length);
+
+    const anchorageAnnotationsLocal = [];
+    for (const a of anchoragePositions) {
+      let best = null, bestDist = Infinity;
+      for (const c of heightCandidates) {
+        const d = Math.hypot(c.x - a.x, c.y - a.y);
+        if (d < bestDist) { bestDist = d; best = c; }
+      }
+      if (best && bestDist < 2500) {
+        anchorageAnnotationsLocal.push({ x: a.x, y: a.y, height: best.value, kind: "ANCHORAGE", textHeight: best.textHeight });
+      }
+    }
+    console.log("anchorages with height:", anchorageAnnotationsLocal.length);
+
+    // ---------- Assign chairs + anchorages ----------
     const chairsByTendon = new Map();
     for (const c of cleaned) {
       let bestTendon = null;
@@ -357,16 +487,25 @@ export default function App() {
       if (bestTendon) {
         const proj = projectOnPolyline(c.x, c.y, bestTendon.vertices);
         const list = chairsByTendon.get(bestTendon.handle) || [];
-        list.push({
-          x: c.x, y: c.y, height: c.height, along: proj.along,
-          chairHandle: c.handle,
-          textHandle: c.textHandle,
-          textHeight: c.textHeight,
-          tendonVertices: bestTendon.vertices,
-        });
+        list.push({ x: c.x, y: c.y, height: c.height, along: proj.along, chairHandle: c.handle, textHandle: c.textHandle, textHeight: c.textHeight, tendonVertices: bestTendon.vertices });
         chairsByTendon.set(bestTendon.handle, list);
       }
     }
+
+    for (const a of anchorageAnnotationsLocal) {
+      let bestTendon = null, bestD = Infinity;
+      for (const t of tendons) {
+        const d = distToPolyline(a.x, a.y, t.vertices);
+        if (d < bestD) { bestD = d; bestTendon = t; }
+      }
+      if (bestTendon && bestD < 2000) {
+        const proj = projectOnPolyline(a.x, a.y, bestTendon.vertices);
+        const list = chairsByTendon.get(bestTendon.handle) || [];
+        list.push({ x: a.x, y: a.y, height: a.height, along: proj.along, chairHandle: "ANCHORAGE", textHandle: null, textHeight: a.textHeight, tendonVertices: bestTendon.vertices, isAnchorage: true, anchorageKind: a.kind });
+        chairsByTendon.set(bestTendon.handle, list);
+      }
+    }
+
     for (const list of chairsByTendon.values()) list.sort((a, b) => a.along - b.along);
 
     const TRIM_GAP = 4500;
@@ -400,24 +539,35 @@ export default function App() {
         let textRot = segAngle + 90;
         if (textRot > 90) textRot -= 180;
         if (textRot < -90) textRot += 180;
-        annotations.push({
-          x: c.x, y: c.y, height: c.height, textRot,
-          textHandle: c.textHandle,
-          textHeight: c.textHeight,
-        });
+        annotations.push({ x: c.x, y: c.y, height: c.height, textRot, textHandle: c.textHandle, textHeight: c.textHeight, isAnchorage: !!c.isAnchorage, anchorageKind: c.anchorageKind });
       }
     }
 
     const bgFiltered = bg.filter(d => {
       if (d.kind !== "text") return true;
       for (const a of annotations) {
-        if (Math.abs(d.x - a.x) < 500 && Math.abs(d.y - a.y) < 500 && d.text === String(a.height)) {
-          return false;
-        }
+        if (!a.textHandle) continue;
+        if (Math.abs(d.x - a.x) < 500 && Math.abs(d.y - a.y) < 500 && d.text === String(a.height)) return false;
       }
       return true;
     });
 
+    // ---------- Attach strand labels to nearest tendon ----------
+    const strandLabelsWithTendon = [];
+    for (const s of strandLabelInserts) {
+      if (!isFinite(s.x) || !isFinite(s.y)) continue;
+      let best = null, bestD = Infinity;
+      for (const t of tendons) {
+        const d = distToPolyline(s.x, s.y, t.vertices);
+        if (d < bestD) { bestD = d; best = t; }
+      }
+      if (best && bestD < 5000) {
+        strandLabelsWithTendon.push({ ...s, tendonHandle: best.handle });
+      }
+    }
+    console.log("strand labels attached:", strandLabelsWithTendon.length);
+
+    // ---------- Crossings ----------
     const tendonLengthMap = new Map();
     for (const t of tendons) tendonLengthMap.set(t.handle, polylineLength(t.vertices));
 
@@ -452,12 +602,7 @@ export default function App() {
               ? { tendon: t2, height: h2.height, dir: lineDir(t2.vertices.slice(b, b + 2)) }
               : { tendon: t1, height: h1.height, dir: lineDir(t1.vertices.slice(a, a + 2)) };
 
-            outPairs.push({
-              x: ip.x, y: ip.y,
-              topTendon: top.tendon.handle, topHeight: top.height, topDir: top.dir,
-              bottomTendon: bottom.tendon.handle, bottomHeight: bottom.height, bottomDir: bottom.dir,
-              gap: Math.abs(top.height - bottom.height),
-            });
+            outPairs.push({ x: ip.x, y: ip.y, topTendon: top.tendon.handle, topHeight: top.height, topDir: top.dir, bottomTendon: bottom.tendon.handle, bottomHeight: bottom.height, bottomDir: bottom.dir, gap: Math.abs(top.height - bottom.height) });
           }
         }
       }
@@ -465,10 +610,12 @@ export default function App() {
 
     setPairs(outPairs);
     setSelected(-1);
-    setInfo(`Chairs: ${cleaned.length} | Tendons: ${tendons.length} | Crossings: ${outPairs.length}`);
+    setInfo(`Chairs: ${cleaned.length} | Anchorages: ${anchorageAnnotationsLocal.length} | Labels: ${strandLabelsWithTendon.length} | Tendons: ${tendons.length} | Crossings: ${outPairs.length}`);
     setBgEntities(bgFiltered);
     setChairAnnotations(annotations);
+    setAnchorageAnnotations(anchorageAnnotationsLocal);
     setTendonPaths(tendons.map(t => t.vertices.map(v => ({ x: v.x, y: v.y }))));
+    setStrandLabels(strandLabelsWithTendon);
 
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const t of tendons) for (const v of t.vertices) {
@@ -485,7 +632,7 @@ export default function App() {
     const scale = Math.min(canvasW / w, canvasH / h) * 0.9;
     const newView = { cx, cy, scale };
     setView(newView);
-    setInitialView(newView);                                     // NEW
+    setInitialView(newView);
   };
 
   // ---------- DRAW ----------
@@ -536,7 +683,10 @@ export default function App() {
           ctx.save();
           const sx = toScreenX(d.x), sy = toScreenY(d.y);
           ctx.translate(sx, sy);
-          if (d.rot) ctx.rotate(-d.rot * Math.PI / 180);
+          let r = d.rot || 0;
+          while (r > 90) r -= 180;
+          while (r < -90) r += 180;
+          if (r) ctx.rotate(-r * Math.PI / 180);
           ctx.font = `${fontPx}px sans-serif`;
           ctx.fillText(d.text, 0, 0);
           ctx.restore();
@@ -572,7 +722,8 @@ export default function App() {
 
     ctx.fillStyle = "#88ccff";
     for (const a of chairAnnotations) {
-      const fontPx = Math.max(6, a.textHeight * scale);
+      if (a.isAnchorage) continue;
+      const fontPx = Math.max(6, Math.min(14, a.textHeight * scale));
       const sx = toScreenX(a.x), sy = toScreenY(a.y);
       ctx.save();
       ctx.translate(sx + 8, sy - 8);
@@ -581,7 +732,31 @@ export default function App() {
       ctx.fillText(String(a.height), 0, 0);
       ctx.restore();
     }
-  }, [view, tendonPaths, pairs, bgEntities, chairAnnotations]);
+
+    for (const a of anchorageAnnotations) {
+      const sx = toScreenX(a.x), sy = toScreenY(a.y);
+      ctx.fillStyle = "#ff66cc";
+      ctx.beginPath();
+      ctx.arc(sx, sy, 3, 0, Math.PI * 2);
+      ctx.fill();
+      const fontPx = Math.max(8, Math.min(14, 180 * scale));
+      ctx.save();
+      ctx.translate(sx + 10, sy - 10);
+      ctx.font = `${fontPx}px sans-serif`;
+      ctx.fillText(String(a.height), 0, 0);
+      ctx.restore();
+    }
+
+    ctx.fillStyle = "#66ff99";
+    for (const s of strandLabels) {
+      const sx = toScreenX(s.x), sy = toScreenY(s.y);
+      ctx.save();
+      ctx.translate(sx + 14, sy + 14);
+      ctx.font = "bold 11px sans-serif";
+      ctx.fillText(s.label, 0, 0);
+      ctx.restore();
+    }
+  }, [view, tendonPaths, pairs, bgEntities, chairAnnotations, anchorageAnnotations, strandLabels]);
 
   // ---------- WHEEL ----------
   useEffect(() => {
@@ -623,9 +798,7 @@ export default function App() {
     setView(v => ({ ...v, cx: p.x, cy: p.y, scale: Math.max(v.scale, 1) }));
   };
 
-  const resetView = () => {                                       // NEW
-    if (initialView) setView(initialView);
-  };
+  const resetView = () => { if (initialView) setView(initialView); };
 
   return (
     <div style={{ padding: 20, fontFamily: "sans-serif" }}>
