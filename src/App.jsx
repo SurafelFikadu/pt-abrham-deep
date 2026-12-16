@@ -1036,14 +1036,12 @@ export default function App() {
     if (!drag || !drag[e.pointerId]) return;
     const pointers = Object.keys(drag);
     if (pointers.length === 1) {
-      // Pan
       const prev = drag[e.pointerId];
       const dx = e.clientX - prev.x;
       const dy = e.clientY - prev.y;
       drag[e.pointerId] = { x: e.clientX, y: e.clientY };
       setView(v => ({ ...v, cx: v.cx - dx / v.scale, cy: v.cy + dy / v.scale }));
     } else if (pointers.length === 2) {
-      // Pinch
       drag[e.pointerId] = { x: e.clientX, y: e.clientY };
       const pts = Object.values(drag);
       const p1 = pts[0], p2 = pts[1];
@@ -1091,7 +1089,6 @@ export default function App() {
       rafRef.current = requestAnimationFrame(() => {
         const canvas = canvasRef.current;
         if (!canvas) return;
-        // Force redraw by bumping view slightly
         setView(v => ({ ...v }));
       });
     };
@@ -1117,9 +1114,6 @@ export default function App() {
         <button onClick={downloadEverythingDxf} disabled={pairs.length === 0}>
           Download everything
         </button>
-        <button onClick={() => setShowTable(s => !s)} disabled={pairs.length === 0}>
-          {showTable ? "Hide table" : "Show table"}
-        </button>
       </div>
 
       <p style={{ color: "#555", margin: "4px 0", fontSize: 13 }}>{info}</p>
@@ -1127,20 +1121,29 @@ export default function App() {
       <canvas
         ref={canvasRef}
         style={{
-          width: "100%",
-          height: "60vh",
+          width: "90%",
+          height: "70vh",
           minHeight: 400,
-          maxHeight: 800,
+          maxHeight: 900,
           border: "1px solid #ccc",
           display: "block",
           cursor: "grab",
           touchAction: "none",
+          margin: "0 auto",
         }}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerUp}
       />
+
+      {pairs.length > 0 && (
+        <div style={{ textAlign: "center", marginTop: 10 }}>
+          <button onClick={() => setShowTable(s => !s)}>
+            {showTable ? "Hide table" : "Show table"}
+          </button>
+        </div>
+      )}
 
       {showTable && pairs.length > 0 && (
         <div style={{ maxHeight: 400, overflow: "auto", marginTop: 10 }}>
