@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import DxfParser from "dxf-parser";
-import { DxfWriter, point3d } from "@tarikjabiri/dxf";
 
 // ---------- geometry helpers ----------
 function segIntersect(p1, p2, p3, p4) {
@@ -250,6 +249,28 @@ function expandInsert(ins, blocks, depth, color) {
   return out;
 }
 
+// ---------- axis-like drawable filter ----------
+function isAxisLikeDrawable(d) {
+  if (d.kind !== "poly") return false;
+  if (!Array.isArray(d.pts) || d.pts.length < 2) return false;
+  let len = 0;
+  for (let i = 0; i < d.pts.length - 1; i++) {
+    len += Math.hypot(d.pts[i + 1].x - d.pts[i].x, d.pts[i + 1].y - d.pts[i].y);
+  }
+  return len > 10000;
+}
+
+// ---------- download helper ----------
+function downloadDxf(filename, content) {
+  const blob = new Blob([content], { type: "application/dxf" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
 // ---------- App ----------
 export default function App() {
   const [pairs, setPairs] = useState([]);
@@ -262,13 +283,18 @@ export default function App() {
   const [chairAnnotations, setChairAnnotations] = useState([]);
   const [anchorageAnnotations, setAnchorageAnnotations] = useState([]);
   const [strandLabels, setStrandLabels] = useState([]);
+  const [originalFileName, setOriginalFileName] = useState("");
+  const [showTable, setShowTable] = useState(false);
 
   const canvasRef = useRef(null);
   const dragRef = useRef(null);
+  const pinchRef = useRef(null);
+  const rafRef = useRef(null);
 
   const handleFile = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setOriginalFileName(file.name.replace(/\.[^.]+$/, ""));
     const text = await file.text();
     const parser = new DxfParser();
     let dxf;
@@ -341,6 +367,9 @@ export default function App() {
     }
     if (xrefCount) console.warn(`Found ${xrefCount} XREF insert(s). XREF contents are NOT in the DXF file.`);
     console.log("background entities:", bg.length);
+
+    const axisLikeCount = bg.filter(isAxisLikeDrawable).length;
+    console.log("axis-like drawables (long polylines > 10000 units):", axisLikeCount, "/", bg.length);
 
     const chairBlocks = dxf.entities.filter(isChairLikeInsert);
     const chairLines = [];
@@ -612,6 +641,7 @@ export default function App() {
     setAnchorageAnnotations(anchorageAnnotationsLocal);
     setTendonPaths(tendons.map(t => t.vertices.map(v => ({ x: v.x, y: v.y }))));
     setStrandLabels(strandLabelsWithTendon);
+    setShowTable(false);
 
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const t of tendons) for (const v of t.vertices) {
@@ -631,48 +661,16 @@ export default function App() {
     setInitialView(newView);
   };
 
-  // ---------- DOWNLOAD 1: markers only ----------
-  const downloadMarkersDxf = () => {
-    if (pairs.length === 0) return;
-
-    const dxf = new DxfWriter();
-    const TICK_UNITS = 600;
-    const half = TICK_UNITS / 2;
-
-    for (const p of pairs) {
-      if (p.topDir) {
-        const dx = p.topDir.x, dy = p.topDir.y;
-        dxf.addLine(
-          point3d(p.x - dx * half, p.y - dy * half, 0),
-          point3d(p.x + dx * half, p.y + dy * half, 0),
-          { colorNumber: 3, layerName: "TOP_TENDON_CROSSING" }
-        );
-      }
-    }
-
-    const dxfString = dxf.stringify();
-    const blob = new Blob([dxfString], { type: "application/dxf" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "tendon-crossing-markers.dxf";
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
-  // ---------- DOWNLOAD 2: full analysis (R12 with VPORT view) ----------
-  const downloadFullAnalysisDxf = () => {
-    if (pairs.length === 0) return;
-
+  // ---------- shared DXF builder (R12 with VPORT) ----------
+  const buildAnalysisDxf = (backgroundMode) => {
     const TICK_UNITS = 600;
     const half = TICK_UNITS / 2;
     const TEXT_H = 50;
 
-    // View center = center of first pair (or 0,0 fallback)
     const vc = pairs[0] || { x: 0, y: 0 };
     const vx = vc.x;
     const vy = vc.y;
-    const vh = 50000;   // view height in drawing units
+    const vh = 50000;
 
     const lines = [];
     const emit = (code, value) => {
@@ -680,14 +678,12 @@ export default function App() {
       lines.push(String(value));
     };
 
-    // HEADER
     emit(0, "SECTION");
     emit(2, "HEADER");
     emit(9, "$ACADVER");
     emit(1, "AC1009");
     emit(0, "ENDSEC");
 
-    // TABLES with VPORT
     emit(0, "SECTION");
     emit(2, "TABLES");
     emit(0, "TABLE");
@@ -732,9 +728,70 @@ export default function App() {
     emit(0, "ENDTAB");
     emit(0, "ENDSEC");
 
-    // ENTITIES
     emit(0, "SECTION");
     emit(2, "ENTITIES");
+
+    if (backgroundMode === "all") {
+      for (const d of bgEntities) {
+        if (d.kind === "poly") {
+          for (let i = 0; i < d.pts.length - 1; i++) {
+            emit(0, "LINE");
+            emit(8, "BACKGROUND");
+            emit(62, 8);
+            emit(10, d.pts[i].x);
+            emit(20, d.pts[i].y);
+            emit(30, 0);
+            emit(11, d.pts[i + 1].x);
+            emit(21, d.pts[i + 1].y);
+            emit(31, 0);
+          }
+        } else if (d.kind === "circle") {
+          emit(0, "CIRCLE");
+          emit(8, "BACKGROUND");
+          emit(62, 8);
+          emit(10, d.x);
+          emit(20, d.y);
+          emit(30, 0);
+          emit(40, d.r);
+        } else if (d.kind === "arc") {
+          emit(0, "ARC");
+          emit(8, "BACKGROUND");
+          emit(62, 8);
+          emit(10, d.x);
+          emit(20, d.y);
+          emit(30, 0);
+          emit(40, d.r);
+          emit(50, d.start * 180 / Math.PI);
+          emit(51, d.end * 180 / Math.PI);
+        } else if (d.kind === "text") {
+          if (!d.text) continue;
+          emit(0, "TEXT");
+          emit(8, "BACKGROUND");
+          emit(62, 8);
+          emit(10, d.x);
+          emit(20, d.y);
+          emit(30, 0);
+          emit(40, Math.max(1, d.h));
+          emit(1, d.text);
+          emit(50, d.rot || 0);
+        }
+      }
+    } else if (backgroundMode === "axes") {
+      for (const d of bgEntities) {
+        if (!isAxisLikeDrawable(d)) continue;
+        for (let i = 0; i < d.pts.length - 1; i++) {
+          emit(0, "LINE");
+          emit(8, "AXIS");
+          emit(62, 8);
+          emit(10, d.pts[i].x);
+          emit(20, d.pts[i].y);
+          emit(30, 0);
+          emit(11, d.pts[i + 1].x);
+          emit(21, d.pts[i + 1].y);
+          emit(31, 0);
+        }
+      }
+    }
 
     for (const path of tendonPaths) {
       if (path.length < 2) continue;
@@ -805,14 +862,20 @@ export default function App() {
     emit(0, "ENDSEC");
     emit(0, "EOF");
 
-    const dxf = lines.join("\n") + "\n";
-    const blob = new Blob([dxf], { type: "application/dxf" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "tendon-full-analysis.dxf";
-    a.click();
-    URL.revokeObjectURL(url);
+    return lines.join("\n") + "\n";
+  };
+
+  // ---------- downloads with original filename ----------
+  const downloadAnalysisWithAxesDxf = () => {
+    if (pairs.length === 0) return;
+    const content = buildAnalysisDxf("axes");
+    downloadDxf(`${originalFileName || "drawing"}-analysis-axes.dxf`, content);
+  };
+
+  const downloadEverythingDxf = () => {
+    if (pairs.length === 0) return;
+    const content = buildAnalysisDxf("all");
+    downloadDxf(`${originalFileName || "drawing"}-everything.dxf`, content);
   };
 
   // ---------- DRAW ----------
@@ -959,19 +1022,60 @@ export default function App() {
     return () => canvas.removeEventListener("wheel", onWheel);
   }, []);
 
-  // ---------- PAN ----------
-  const onMouseDown = (e) => {
-    dragRef.current = { startX: e.clientX, startY: e.clientY, startCx: view.cx, startCy: view.cy };
+  // ---------- PAN (mouse + touch + pinch) ----------
+  const onPointerDown = (e) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    canvas.setPointerCapture(e.pointerId);
+    if (!dragRef.current) dragRef.current = {};
+    dragRef.current[e.pointerId] = { x: e.clientX, y: e.clientY };
   };
-  const onMouseMove = (e) => {
+
+  const onPointerMove = (e) => {
     const drag = dragRef.current;
-    if (!drag) return;
-    const dx = e.clientX - drag.startX;
-    const dy = e.clientY - drag.startY;
-    setView(v => ({ ...v, cx: drag.startCx - dx / v.scale, cy: drag.startCy + dy / v.scale }));
+    if (!drag || !drag[e.pointerId]) return;
+    const pointers = Object.keys(drag);
+    if (pointers.length === 1) {
+      // Pan
+      const prev = drag[e.pointerId];
+      const dx = e.clientX - prev.x;
+      const dy = e.clientY - prev.y;
+      drag[e.pointerId] = { x: e.clientX, y: e.clientY };
+      setView(v => ({ ...v, cx: v.cx - dx / v.scale, cy: v.cy + dy / v.scale }));
+    } else if (pointers.length === 2) {
+      // Pinch
+      drag[e.pointerId] = { x: e.clientX, y: e.clientY };
+      const pts = Object.values(drag);
+      const p1 = pts[0], p2 = pts[1];
+      const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      if (!pinchRef.current) {
+        pinchRef.current = { dist, cx: view.cx, cy: view.cy, scale: view.scale };
+        return;
+      }
+      const factor = dist / pinchRef.current.dist;
+      const newScale = Math.max(0.001, Math.min(200, pinchRef.current.scale * factor));
+      const canvas = canvasRef.current;
+      const rect = canvas.getBoundingClientRect();
+      const midX = (p1.x + p2.x) / 2 - rect.left;
+      const midY = (p1.y + p2.y) / 2 - rect.top;
+      const w = rect.width, h = rect.height;
+      const wx = pinchRef.current.cx + (midX - w / 2) / pinchRef.current.scale;
+      const wy = pinchRef.current.cy - (midY - h / 2) / pinchRef.current.scale;
+      setView({
+        scale: newScale,
+        cx: wx - (midX - w / 2) / newScale,
+        cy: wy + (midY - h / 2) / newScale,
+      });
+    }
   };
-  const onMouseUp = () => { dragRef.current = null; };
-  const onMouseLeave = () => { dragRef.current = null; };
+
+  const onPointerUp = (e) => {
+    if (dragRef.current) {
+      delete dragRef.current[e.pointerId];
+      if (Object.keys(dragRef.current).length === 0) dragRef.current = null;
+      if (Object.keys(dragRef.current || {}).length < 2) pinchRef.current = null;
+    }
+  };
 
   const zoomTo = (p) => {
     setSelected(pairs.indexOf(p));
@@ -980,31 +1084,65 @@ export default function App() {
 
   const resetView = () => { if (initialView) setView(initialView); };
 
+  // ---------- resize (RAF-debounced) ----------
+  useEffect(() => {
+    const onResize = () => {
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      rafRef.current = requestAnimationFrame(() => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        // Force redraw by bumping view slightly
+        setView(v => ({ ...v }));
+      });
+    };
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    };
+  }, []);
+
   return (
-    <div style={{ padding: 20, fontFamily: "sans-serif" }}>
-      <h1>PT Slab — Tendon Crossings</h1>
-      <input type="file" accept=".dxf" onChange={handleFile} />
-      <button onClick={resetView} disabled={!initialView} style={{ marginLeft: 8, padding: "2px 10px" }}>
-        Reset zoom
-      </button>
-      <button onClick={downloadMarkersDxf} disabled={pairs.length === 0} style={{ marginLeft: 8, padding: "2px 10px" }}>
-        Download markers DXF
-      </button>
-      <button onClick={downloadFullAnalysisDxf} disabled={pairs.length === 0} style={{ marginLeft: 8, padding: "2px 10px" }}>
-        Download full analysis DXF
-      </button>
-      <p style={{ color: "#555" }}>{info}</p>
+    <div style={{ padding: "clamp(8px, 2vw, 20px)", fontFamily: "sans-serif" }}>
+      <h1 style={{ fontSize: "clamp(16px, 4vw, 24px)", margin: "0 0 8px" }}>
+        PT Slab — Tendon Crossings
+      </h1>
+
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", marginBottom: 8 }}>
+        <input type="file" accept=".dxf" onChange={handleFile} />
+        <button onClick={resetView} disabled={!initialView}>Reset zoom</button>
+        <button onClick={downloadAnalysisWithAxesDxf} disabled={pairs.length === 0}>
+          Download analysis + axes
+        </button>
+        <button onClick={downloadEverythingDxf} disabled={pairs.length === 0}>
+          Download everything
+        </button>
+        <button onClick={() => setShowTable(s => !s)} disabled={pairs.length === 0}>
+          {showTable ? "Hide table" : "Show table"}
+        </button>
+      </div>
+
+      <p style={{ color: "#555", margin: "4px 0", fontSize: 13 }}>{info}</p>
 
       <canvas
         ref={canvasRef}
-        style={{ width: "100%", height: 600, border: "1px solid #ccc", display: "block", cursor: "grab" }}
-        onMouseDown={onMouseDown}
-        onMouseMove={onMouseMove}
-        onMouseUp={onMouseUp}
-        onMouseLeave={onMouseLeave}
+        style={{
+          width: "100%",
+          height: "60vh",
+          minHeight: 400,
+          maxHeight: 800,
+          border: "1px solid #ccc",
+          display: "block",
+          cursor: "grab",
+          touchAction: "none",
+        }}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        onPointerCancel={onPointerUp}
       />
 
-      {pairs.length > 0 && (
+      {showTable && pairs.length > 0 && (
         <div style={{ maxHeight: 400, overflow: "auto", marginTop: 10 }}>
           <table border={1} cellPadding={6} style={{ borderCollapse: "collapse", fontSize: 13 }}>
             <thead style={{ background: "#eee", position: "sticky", top: 0 }}>
